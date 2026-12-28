@@ -39,6 +39,16 @@ serve(async (req) => {
     return json({ found: (data.total ?? 0) > 0, id: data.results?.[0]?.id ?? null });
   }
 
+  // ── Which company permissions the token has (read-only) ───────────────────
+  if (action === 'check_access') {
+    const info = await hs('/oauth/v2/private-apps/get/access-token-info', 'POST', { tokenKey: token });
+    const scopes: string[] = info?.scopes ?? [];
+    return json({
+      companiesRead:  scopes.includes('crm.objects.companies.read'),
+      companiesWrite: scopes.includes('crm.objects.companies.write'),
+    });
+  }
+
   // ── Legacy direct create ──────────────────────────────────────────────────
   if (action === 'create') {
     const { properties } = body;
@@ -124,6 +134,16 @@ serve(async (req) => {
       }
     }
 
+    // ── Company "Notes" field (newest entry on top, existing text kept) ────
+    let companyNotesUpdated = false;
+    if (notes && companyId) {
+      try {
+        companyNotesUpdated = await prependCompanyNotes(hs, companyId, companyNotesEntry(payload, showName, isDemoBooked));
+      } catch (e) {
+        console.error('HubSpot company Notes update failed:', e);
+      }
+    }
+
     // ── Slack notification ─────────────────────────────────────────────────
     const slackWebhook = Deno.env.get('SLACK_WEBHOOK_URL');
     if (slackWebhook) {
@@ -169,7 +189,7 @@ serve(async (req) => {
       });
     }
 
-    return json({ contactId, dealId, companyId, noteId });
+    return json({ contactId, dealId, companyId, noteId, companyNotesUpdated });
   }
 
   // ── Retroactive note (backfill from Slack data) ───────────────────────────
@@ -200,6 +220,49 @@ serve(async (req) => {
 
   return json({ error: 'Unknown action' }, 400);
 });
+
+// ── Company "Notes" field (rich text) ─────────────────────────────────────────
+const escapeHtml = (v: string) =>
+  v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+function companyNotesEntry(payload: Record<string, string>, showName: string, isDemoBooked: boolean): string {
+  const date = new Date().toLocaleDateString('en-US', {
+    timeZone: 'America/Denver', month: 'numeric', day: 'numeric', year: '2-digit',
+  });
+  const heading = [date, showName, isDemoBooked ? 'Demo Booked' : 'Follow Up', payload.repName].filter(Boolean).join(' | ');
+  const stats = [
+    payload.ordersPerMonth ? `Monthly orders: ${payload.ordersPerMonth}` : '',
+    payload.aov            ? `AOV: ${payload.aov}`                       : '',
+  ].filter(Boolean).join(' | ');
+  const lines = [stats, ...String(payload.notes).split(/\r?\n/)].filter((l) => l.trim());
+  return `<p><strong>${escapeHtml(heading)}</strong></p>` +
+    lines.map((l) => `<p>${escapeHtml(l)}</p>`).join('') + '<br>';
+}
+
+async function prependCompanyNotes(
+  hs: (path: string, method: string, body?: unknown) => Promise<unknown>,
+  companyId: string,
+  entry: string,
+): Promise<boolean> {
+  const company = await hs(`/crm/v3/objects/companies/${companyId}?properties=notes`, 'GET') as
+    { id?: string; properties?: { notes?: string | null }; message?: string };
+  // Never write unless the current value was read, or we would wipe it
+  if (!company.id || !company.properties) {
+    console.error('HubSpot company Notes not read, skipping update:', company.message);
+    return false;
+  }
+  const existing = company.properties.notes || '';
+  if (existing.startsWith(entry)) return true; // same submission sent twice
+  const notes = entry + existing;
+  if (notes.length > 65000) { // HubSpot's limit is 65,536 characters
+    console.error('HubSpot company Notes is full, skipping update:', companyId);
+    return false;
+  }
+  const updated = await hs(`/crm/v3/objects/companies/${companyId}`, 'PATCH', { properties: { notes } }) as
+    { id?: string; message?: string };
+  if (!updated.id) console.error('HubSpot company Notes update failed:', updated.message);
+  return Boolean(updated.id);
+}
 
 // ── Shared sync logic ─────────────────────────────────────────────────────────
 // Owner is set ONLY when creating new records — never overwritten on existing ones
@@ -258,18 +321,25 @@ async function syncContact(
   let companyId: string | null =
     ((booth.hubspotUrl as string) || '').match(/\/(?:0-2|company)\/(\d+)/)?.[1] ?? null;
 
+  const domain = ((booth.domain as string) || '').trim().toLowerCase()
+    .replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[/?#].*$/, '');
+
+  let searchFailed = false;
   const searchCompany = async (prop: string, value: string): Promise<string | null> => {
     const res = await hs('/crm/v3/objects/companies/search', 'POST', {
       filterGroups: [{ filters: [{ propertyName: prop, operator: 'EQ', value }] }],
       limit: 1,
       properties: ['domain', 'name'],
     }) as { total?: number; results?: Array<{ id: string }>; message?: string };
-    if (res.message) console.error('HubSpot company search failed:', res.message);
+    if (res.message || res.total === undefined) {
+      searchFailed = true;
+      console.error('HubSpot company search failed:', res.message);
+    }
     return (res.total ?? 0) > 0 ? res.results![0].id : null;
   };
 
   try {
-    if (!companyId && booth.domain)      companyId = await searchCompany('domain', booth.domain as string);
+    if (!companyId && domain)            companyId = await searchCompany('domain', domain);
     if (!companyId && booth.companyName) companyId = await searchCompany('name', booth.companyName as string);
 
     // Fall back to the company HubSpot already has on the contact
@@ -279,10 +349,11 @@ async function syncContact(
       companyId = contact.properties?.associatedcompanyid || null;
     }
 
-    if (!companyId && booth.companyName) {
+    // A failed search is not "no match": creating here would make duplicates
+    if (!companyId && !searchFailed && booth.companyName) {
       // New company: assign rep as owner
       const companyProps: Record<string, string> = { name: booth.companyName as string };
-      if (booth.domain) companyProps.domain = booth.domain as string;
+      if (domain)       companyProps.domain = domain;
       if (repOwnerId)   companyProps.hubspot_owner_id = repOwnerId;
       const created = await hs('/crm/v3/objects/companies', 'POST', { properties: companyProps }) as { id?: string };
       companyId = created.id ?? null;
