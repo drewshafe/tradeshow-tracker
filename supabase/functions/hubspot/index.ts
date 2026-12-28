@@ -66,6 +66,7 @@ serve(async (req) => {
       domain:                payload.domain,
       recordId:              payload.recordId  || null,
       hsDealId:              payload.hsDealId  || null,
+      hubspotUrl:            payload.hubspotCompanyUrl || null,
       estimatedMonthlySales: null,
     };
 
@@ -80,7 +81,8 @@ serve(async (req) => {
 
     // ── HubSpot note via v1 Engagements API ───────────────────────────────
     const notes = payload.notes || '';
-    if (notes && (contactId || dealId)) {
+    let noteId: string | null = null;
+    if (notes && (contactId || dealId || companyId)) {
       try {
         const noteBody = [
           `${isDemoBooked ? 'Demo Booked' : 'Follow Up'} — ${showName}`,
@@ -95,18 +97,30 @@ serve(async (req) => {
         if (companyId) associations.companyIds  = [parseInt(companyId)];
         if (dealId)    associations.dealIds      = [parseInt(dealId)];
 
-        await hs('/engagements/v1/engagements', 'POST', {
-          engagement: {
-            active:    true,
-            ownerId:   repOwnerId ? parseInt(repOwnerId) : undefined,
-            type:      'NOTE',
-            timestamp: new Date().getTime(),
-          },
-          associations,
-          metadata: { body: noteBody },
-        });
-      } catch {
+        const createNote = async (assoc: Record<string, number[]>) => {
+          const res = await hs('/engagements/v1/engagements', 'POST', {
+            engagement: {
+              active:    true,
+              ownerId:   repOwnerId ? parseInt(repOwnerId) : undefined,
+              type:      'NOTE',
+              timestamp: new Date().getTime(),
+            },
+            associations: assoc,
+            metadata: { body: noteBody },
+          });
+          if (!res?.engagement?.id) console.error('HubSpot note failed:', JSON.stringify(res));
+          return res?.engagement?.id ? String(res.engagement.id) : null;
+        };
+
+        noteId = await createNote(associations);
+        // A stale company ID must not cost us the contact/deal note
+        if (!noteId && companyId && (contactId || dealId)) {
+          const { companyIds: _drop, ...rest } = associations;
+          noteId = await createNote(rest);
+        }
+      } catch (e) {
         // Note creation is best-effort
+        console.error('HubSpot note failed:', e);
       }
     }
 
@@ -155,7 +169,7 @@ serve(async (req) => {
       });
     }
 
-    return json({ contactId, dealId });
+    return json({ contactId, dealId, companyId, noteId });
   }
 
   // ── Retroactive note (backfill from Slack data) ───────────────────────────
@@ -239,20 +253,31 @@ async function syncContact(
   }
 
   // ── 2. Find/create company ────────────────────────────────────────────────
-  let companyId: string | null = null;
+  // The booth's HubSpot company URL is authoritative (…/record/0-2/<id> or …/company/<id>).
+  // booth.recordId is NOT usable here: it gets overwritten with the contact ID after a sync.
+  let companyId: string | null =
+    ((booth.hubspotUrl as string) || '').match(/\/(?:0-2|company)\/(\d+)/)?.[1] ?? null;
 
   const searchCompany = async (prop: string, value: string): Promise<string | null> => {
     const res = await hs('/crm/v3/objects/companies/search', 'POST', {
       filterGroups: [{ filters: [{ propertyName: prop, operator: 'EQ', value }] }],
       limit: 1,
       properties: ['domain', 'name'],
-    }) as { total?: number; results?: Array<{ id: string }> };
+    }) as { total?: number; results?: Array<{ id: string }>; message?: string };
+    if (res.message) console.error('HubSpot company search failed:', res.message);
     return (res.total ?? 0) > 0 ? res.results![0].id : null;
   };
 
   try {
-    if (booth.domain)       companyId = await searchCompany('domain', booth.domain as string);
+    if (!companyId && booth.domain)      companyId = await searchCompany('domain', booth.domain as string);
     if (!companyId && booth.companyName) companyId = await searchCompany('name', booth.companyName as string);
+
+    // Fall back to the company HubSpot already has on the contact
+    if (!companyId && contactId) {
+      const contact = await hs(`/crm/v3/objects/contacts/${contactId}?properties=associatedcompanyid`, 'GET') as
+        { properties?: { associatedcompanyid?: string | null } };
+      companyId = contact.properties?.associatedcompanyid || null;
+    }
 
     if (!companyId && booth.companyName) {
       // New company: assign rep as owner
